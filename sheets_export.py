@@ -12,12 +12,15 @@ from gsheets_cache import (
 )
 from webdb_client import parse_gmt7_formatted_to_iso
 
-_HEADER = ["QR", "Board", "Import Time", "Attempt", "Defect"]
-_COMPLETED_HEADER = ["QR", "Board", "Import Time", "Attempt", "Defect", "Complete Time", "Debug"]
+# Colour / Scan Time / Process are trailing columns so a same-shift delete
+# can undo its PROD5 sheet row (matched on BoardColour, shift of the scan,
+# and Process) even for rows loaded back from these sheets.
+_HEADER = ["QR", "Board", "Import Time", "Attempt", "Defect", "Colour", "Scan Time"]
+_COMPLETED_HEADER = ["QR", "Board", "Import Time", "Attempt", "Defect", "Complete Time", "Debug", "Colour"]
 _COMPLETED_TAB_NAME = "Debug_Completed"
-_ONLINE_REPAIR_HEADER = ["QR", "Board", "Repair Time", "Debug", "Defect"]
+_ONLINE_REPAIR_HEADER = ["QR", "Board", "Repair Time", "Debug", "Defect", "Colour"]
 _ONLINE_REPAIR_TAB_NAME = "Debug_Online"
-_MRB_HEADER = ["QR", "Board", "MRB Time", "Debug", "Defect"]
+_MRB_HEADER = ["QR", "Board", "MRB Time", "Debug", "Defect", "Colour", "Process"]
 _MRB_TAB_NAME = "MRB"
 # Shared across Debug/Assembly Rework (see firestore_client.QR_CHANGES_COLLECTION) -
 # one tab, not a debug/AR pair like the others above.
@@ -152,15 +155,7 @@ def load_operator_names(key_path: Path, sheet_id: str) -> dict:
 
 def export_devices(worksheet, devices: list[dict]) -> None:
     """Overwrite the sheet with the current full device list (report mirror)."""
-    rows = [_HEADER]
-    for device in devices:
-        rows.append([
-            device.get("qr", ""),
-            device.get("board", ""),
-            device.get("import_time", ""),
-            device.get("attempt_count", ""),
-            device.get("defect", ""),
-        ])
+    rows = [_HEADER] + [_device_row(device) for device in devices]
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows)
 
@@ -172,6 +167,8 @@ def _device_row(device: dict) -> list:
         device.get("import_time", ""),
         device.get("attempt_count", ""),
         device.get("defect", ""),
+        device.get("color") or "",
+        device.get("scan_time", ""),
     ]
 
 
@@ -199,7 +196,7 @@ def read_devices_from_sheet(worksheet) -> list[dict]:
     shouldn't make the whole Load fail."""
     devices = []
     for row in worksheet.get_all_values()[1:]:
-        row = (row + [""] * 5)[:5]
+        row = (row + [""] * 7)[:7]
         qr = row[0].strip()
         if not qr:
             continue
@@ -210,6 +207,9 @@ def read_devices_from_sheet(worksheet) -> list[dict]:
             "import_time_iso": parse_gmt7_formatted_to_iso(row[2]),
             "attempt_count": row[3],
             "defect": row[4],
+            "color": row[5] or None,
+            "scan_time": row[6],
+            "scan_time_iso": parse_gmt7_formatted_to_iso(row[6]) if row[6] else None,
         })
     return devices
 
@@ -217,17 +217,7 @@ def read_devices_from_sheet(worksheet) -> list[dict]:
 def export_completed_devices(worksheet, devices: list[dict]) -> None:
     """Overwrite the "Completed from Buffer" tab with devices that passed
     Prog Main and were moved out of the active buffer."""
-    rows = [_COMPLETED_HEADER]
-    for device in devices:
-        rows.append([
-            device.get("qr", ""),
-            device.get("board", ""),
-            device.get("import_time", ""),
-            device.get("attempt_count", ""),
-            device.get("defect", ""),
-            device.get("complete_time", ""),
-            device.get("debug_operator") or "No info",
-        ])
+    rows = [_COMPLETED_HEADER] + [_completed_row(device) for device in devices]
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows)
 
@@ -241,6 +231,7 @@ def _completed_row(device: dict) -> list:
         device.get("defect", ""),
         device.get("complete_time", ""),
         device.get("debug_operator") or "No info",
+        device.get("color") or "",
     ]
 
 
@@ -261,7 +252,7 @@ def read_completed_from_sheet(worksheet) -> list[dict]:
     list_devices() read."""
     devices = []
     for row in worksheet.get_all_values()[1:]:
-        row = (row + [""] * 7)[:7]
+        row = (row + [""] * 8)[:8]
         qr = row[0].strip()
         if not qr:
             continue
@@ -275,39 +266,34 @@ def read_completed_from_sheet(worksheet) -> list[dict]:
             "complete_time": row[5],
             "complete_time_iso": parse_gmt7_formatted_to_iso(row[5]),
             "debug_operator": row[6],
+            "color": row[7] or None,
         })
     return devices
 
 
 def export_online_repairs(worksheet, records: list[dict]) -> None:
     """Overwrite the "Online Repair" tab with the full online-repair log."""
-    rows = [_ONLINE_REPAIR_HEADER]
-    for record in records:
-        rows.append([
-            record.get("qr", ""),
-            record.get("board", ""),
-            record.get("repair_time", ""),
-            record.get("debug_operator") or "No info",
-            record.get("defect", ""),
-        ])
+    rows = [_ONLINE_REPAIR_HEADER] + [_online_repair_row(record) for record in records]
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows)
+
+
+def _online_repair_row(record: dict) -> list:
+    return [
+        record.get("qr", ""),
+        record.get("board", ""),
+        record.get("repair_time", ""),
+        record.get("debug_operator") or "No info",
+        record.get("defect", ""),
+        record.get("color") or "",
+    ]
 
 
 def sync_online_repair_added(worksheet, record: dict) -> None:
     """Append one online-repair event to its sheet - this is an append-only
     log (the same QR can legitimately repeat, repaired again later), so
     unlike Buffer's upsert this is always a plain append, never an update."""
-    call_with_retry(
-        worksheet.append_row,
-        [
-            record.get("qr", ""),
-            record.get("board", ""),
-            record.get("repair_time", ""),
-            record.get("debug_operator") or "No info",
-            record.get("defect", ""),
-        ],
-    )
+    call_with_retry(worksheet.append_row, _online_repair_row(record))
 
 
 def sync_online_repair_removed(worksheet, qr: str, repair_time: str) -> None:
@@ -326,7 +312,7 @@ def read_online_repairs_from_sheet(worksheet) -> list[dict]:
     key each displayed row on."""
     records = []
     for i, row in enumerate(worksheet.get_all_values()[1:], start=2):
-        row = (row + [""] * 5)[:5]
+        row = (row + [""] * 6)[:6]
         qr = row[0].strip()
         if not qr:
             continue
@@ -338,35 +324,34 @@ def read_online_repairs_from_sheet(worksheet) -> list[dict]:
             "repair_time_iso": parse_gmt7_formatted_to_iso(row[2]),
             "debug_operator": row[3],
             "defect": row[4],
+            "color": row[5] or None,
         })
     return records
 
 
 def export_mrb_devices(worksheet, devices: list[dict]) -> None:
     """Overwrite the "MRB" tab with the full MRB (scrap) log."""
-    rows = [_MRB_HEADER]
-    for device in devices:
-        rows.append([
-            device.get("qr", ""),
-            device.get("board", ""),
-            device.get("mrb_time", ""),
-            device.get("debug_operator") or "No info",
-            device.get("defect", ""),
-        ])
+    rows = [_MRB_HEADER] + [_mrb_row(device) for device in devices]
     worksheet.clear()
     worksheet.update(range_name="A1", values=rows)
 
 
-def sync_mrb_upserted(worksheet, device: dict) -> None:
-    """Add or update one MRB row - keyed by QR, like Buffer/Completed (a
-    given QR is only ever scrapped once, see firestore_client.add_mrb_device)."""
-    call_with_retry(upsert_row, worksheet, device.get("qr", ""), [
+def _mrb_row(device: dict) -> list:
+    return [
         device.get("qr", ""),
         device.get("board", ""),
         device.get("mrb_time", ""),
         device.get("debug_operator") or "No info",
         device.get("defect", ""),
-    ])
+        device.get("color") or "",
+        device.get("process", ""),
+    ]
+
+
+def sync_mrb_upserted(worksheet, device: dict) -> None:
+    """Add or update one MRB row - keyed by QR, like Buffer/Completed (a
+    given QR is only ever scrapped once, see firestore_client.add_mrb_device)."""
+    call_with_retry(upsert_row, worksheet, device.get("qr", ""), _mrb_row(device))
 
 
 def sync_mrb_removed(worksheet, qr: str) -> None:
@@ -379,7 +364,7 @@ def read_mrb_from_sheet(worksheet) -> list[dict]:
     _fetch_on_demand) instead of a Firestore list_devices() read."""
     devices = []
     for row in worksheet.get_all_values()[1:]:
-        row = (row + [""] * 5)[:5]
+        row = (row + [""] * 7)[:7]
         qr = row[0].strip()
         if not qr:
             continue
@@ -390,6 +375,8 @@ def read_mrb_from_sheet(worksheet) -> list[dict]:
             "mrb_time_iso": parse_gmt7_formatted_to_iso(row[2]),
             "debug_operator": row[3],
             "defect": row[4],
+            "color": row[5] or None,
+            "process": row[6],
         })
     return devices
 

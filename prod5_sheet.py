@@ -11,9 +11,12 @@ from gsheets_cache import get_spreadsheet
 # once the company blocked bot/tool access to those two separate files.
 # Only the destination changed - column layout, merge behaviour and
 # everything else in this module is untouched.
-_FROM_TAB_NAME = "Debug_From"
-_FACT_OK_TAB_NAME = "Debug_D&R_Ok"
-_FACT_DR_TAB_NAME = "Debug_Fact_D&R"
+# Debug logs into one FROM (buffer income) + one Fact (repairs out) tab per
+# workcell - the workcell is each board's Type in "Buffer file - PCB choice".
+DEBUG_WORKCELLS = ("PROD", "FIRE", "VIDEO")
+DEBUG_PROCESS_LINE = "Line"
+DEBUG_PROCESS_BUFFER_REPAIR = "Buffer Repair"
+_DEBUG_FROM_LABEL = "from Test"
 _GMT7 = dt.timezone(dt.timedelta(hours=7))
 
 
@@ -54,7 +57,7 @@ _PROD5_EXCLUDED_BOARD_MARKERS = ("MCO.001.OVB.001v8",)
 def should_skip_prod5_sheet(raw_board_name) -> bool:
     """True if `raw_board_name` (the untranslated board_name WebDB itself
     returns, not the resolved display option) has no home in this
-    spreadsheet and record_from_scan/record_completed/record_line_activity
+    spreadsheet and record_debug_from/record_debug_fact
     should be skipped entirely for it."""
     if not raw_board_name:
         return False
@@ -69,20 +72,24 @@ def should_skip_prod5_sheet(raw_board_name) -> bool:
 _lock = threading.Lock()
 
 
-def init_from_sheet(key_path, sheet_id):
-    """Connect to the "Debug_From" tab (see this module's docstring)."""
-    return get_spreadsheet(key_path, sheet_id).worksheet(_FROM_TAB_NAME)
+def debug_tab_name(kind: str, workcell: str) -> str:
+    """kind is "from" or "fact" - e.g. ("from", "PROD") -> "Debug_FROM_PROD"."""
+    return f"Debug_{'FROM' if kind == 'from' else 'Fact'}_{workcell}"
 
 
-def init_fact_ok_sheet(key_path, sheet_id):
-    """Connect to the "Debug_D&R_Ok" tab (see this module's docstring)."""
-    return get_spreadsheet(key_path, sheet_id).worksheet(_FACT_OK_TAB_NAME)
-
-
-def init_fact_dr_sheet(key_path, sheet_id):
-    """Connect to the "Debug_Fact_D&R" tab (see this module's docstring).
-    Never auto-created, only ever connected to."""
-    return get_spreadsheet(key_path, sheet_id).worksheet(_FACT_DR_TAB_NAME)
+def init_debug_sheets(key_path, sheet_id) -> dict:
+    """Connect to all six Debug_FROM_*/Debug_Fact_* tabs in one metadata
+    read. Returns {(kind, workcell): worksheet} for every tab that exists -
+    a missing tab is simply absent, so the caller can warn and log writes
+    to it as unavailable without losing the other five."""
+    by_title = {ws.title: ws for ws in get_spreadsheet(key_path, sheet_id).worksheets()}
+    sheets = {}
+    for kind in ("from", "fact"):
+        for workcell in DEBUG_WORKCELLS:
+            ws = by_title.get(debug_tab_name(kind, workcell))
+            if ws is not None:
+                sheets[(kind, workcell)] = ws
+    return sheets
 
 
 def shift_and_period(now_gmt7: dt.datetime) -> tuple[str, str]:
@@ -103,7 +110,7 @@ def shift_and_period(now_gmt7: dt.datetime) -> tuple[str, str]:
 def _row_range(sheet_id: int, row: int, end_column_index: int = 7) -> dict:
     """A-G by default (Period/Shift/Process/Operator/Board/Colour/Qty) - the
     columns _record_row ever writes. Never extends into H+ so this can't
-    collide with the protected columns further right on Fact-D&R. Callers
+    collide with protected columns further right. Callers
     with a different column layout (e.g. the Assembly Rework FROM sheet,
     which also validates column K) pass a wider end_column_index."""
     return {
@@ -149,6 +156,15 @@ def _copy_validation_and_format(worksheet, source_row: int, dest_row: int, end_c
         pass
 
 
+def _ensure_row_exists(worksheet, row_index: int) -> None:
+    """Explicit-range writes (unlike append_row) never grow the grid, so
+    writing one row past the sheet's last row fails outright - add room
+    first. row_count can be stale if another machine already grew the
+    sheet; that only means an extra batch of blank rows, never a failure."""
+    if row_index > worksheet.row_count:
+        _write_with_retry(lambda: worksheet.add_rows(500))
+
+
 def board_colour_for(color) -> str:
     if not color:
         return "No Colour"
@@ -163,12 +179,14 @@ def board_colour_for(color) -> str:
 def _record_row(
     worksheet, board: str, color, operator: str, label_column_value: str, trailing_values: list,
 ) -> None:
-    """Shared logic for the FROM, Fact-D&R_ok and Fact-D&R sheets: the first
-    event of a given day+shift+type (Board+BoardColour+Operator) creates a
-    new line with Qty 1. Any further matching event in that same day+shift
-    bumps that same line's Qty instead of creating a duplicate line - rows
-    are appended chronologically, so today's entries (if any) sit at the
-    tail and scanning stops as soon as an older Period is reached.
+    """Shared logic for Debug's FROM and Fact sheets: the first event of a
+    given day+shift+type (column C label+Board+BoardColour+Operator)
+    creates a new line with Qty 1. Any further matching event in that same
+    day+shift bumps that same line's Qty instead of creating a duplicate
+    line - rows are appended chronologically, so today's entries (if any)
+    sit at the tail and scanning stops as soon as an older Period is
+    reached. The label is part of the key because the Fact sheets put
+    "Line" and "Buffer Repair" events side by side in column C.
 
     `trailing_values` fills whatever columns follow Qty on that particular
     sheet (they don't all have the same trailing column layout).
@@ -181,14 +199,14 @@ def _record_row(
         all_values = worksheet.get_all_values()
         for row_index in range(_last_real_row(all_values), 1, -1):  # 1-based rows, skip header
             row = all_values[row_index - 1]
-            row_period, row_shift, _label, row_operator, row_board, row_colour, row_qty = (
+            row_period, row_shift, row_label, row_operator, row_board, row_colour, row_qty = (
                 row + [""] * 7
             )[:7]
             if row_period != period:
                 break
             if (
-                row_shift == shift and row_board == board and row_colour == board_colour
-                and row_operator == operator
+                row_shift == shift and row_label == label_column_value and row_board == board
+                and row_colour == board_colour and row_operator == operator
             ):
                 try:
                     new_qty = int(row_qty) + 1
@@ -208,56 +226,33 @@ def _record_row(
         # row lower and further right than the last, forever. _last_real_row
         # already computed the one true answer two lines above; just
         # write there directly instead of asking Sheets to guess again.
+        _ensure_row_exists(worksheet, new_row_index)
         _write_with_retry(lambda: worksheet.update(
             range_name=f"A{new_row_index}:{end_col}{new_row_index}",
             values=[row_values],
             value_input_option="USER_ENTERED",
         ))
-        if new_row_index > 2:  # a real data row exists above to copy validation/format from
-            _copy_validation_and_format(worksheet, source_row=new_row_index - 1, dest_row=new_row_index)
 
 
-def record_from_scan(worksheet, board: str, color) -> None:
-    """Record one "new QR added to buffer" event in the FROM sheet."""
+def record_debug_from(worksheet, board: str, color, workcell: str) -> None:
+    """Record one "new QR added to buffer" event in a Debug_FROM_* sheet.
+    Columns: Period|Shift|From|Operator|Board|BoardColour|Qty|Subtype|
+    Number of tasks|Remarks|Check|Workcell."""
     _record_row(
-        worksheet, board, color, operator="", label_column_value="from Test",
-        trailing_values=["", "", "", "Check", ""],
+        worksheet, board, color, operator="", label_column_value=_DEBUG_FROM_LABEL,
+        trailing_values=["", "", "", "Check", workcell],
     )
 
 
-def record_completed(worksheet, board: str, color) -> None:
-    """Record one "device passed and moved to Completed" event in the
-    Fact-D&R_ok sheet."""
+def record_debug_fact(worksheet, process: str, operator: str, board: str, color, workcell: str) -> None:
+    """Record one repair event in a Debug_Fact_* sheet - process is "Line"
+    (repaired straight off the line) or "Buffer Repair" (a unit that was
+    sitting in Buffer). MRB uses the same two values, by where the unit
+    came from. Columns: Period|Shift|Process|Operator|Board|BoardColour|
+    Qty|Remarks|Check|Workcell."""
     _record_row(
-        worksheet, board, color, operator="", label_column_value="TEST",
-        trailing_values=["", "", "", "", ""],
-    )
-
-
-def record_mrb(worksheet, board: str, color) -> None:
-    """Record one "device sent to MRB (scrap)" event in the Fact-D&R_ok
-    sheet - same shape as record_completed, but column C ("District to")
-    is "MRB" instead of "TEST" (a valid option in that column's existing
-    dropdown), since these units don't count as a normal completed pass."""
-    _record_row(
-        worksheet, board, color, operator="", label_column_value="MRB",
-        trailing_values=["", "", "", "", ""],
-    )
-
-
-def record_line_activity(worksheet, board: str, color, operator: str) -> None:
-    """Record one "new QR added to buffer" event in the Fact-D&R sheet -
-    same buffer-income event as record_from_scan, but this sheet also
-    separates lines by Operator (not just day+shift+type), since it's
-    shared with an unrelated per-person Line/Assembly tracking workflow.
-
-    Column K ("Check") on this sheet is protected (write-blocked for our
-    service account) - trailing_values only goes through REF/SCRAP/Remarks
-    (columns H-J) so the row write never touches K at all.
-    """
-    _record_row(
-        worksheet, board, color, operator=operator, label_column_value="Line",
-        trailing_values=["", "", ""],
+        worksheet, board, color, operator=operator, label_column_value=process,
+        trailing_values=["", "Check", workcell],
     )
 
 
@@ -268,9 +263,9 @@ def _decrement_or_remove_row(
     the matching row (by 1-based row_index): decrement its Qty, or remove
     the line entirely if that would take Qty to 0. Uses delete_rows() only
     where confirmed structurally safe (no protected columns share that
-    row - Debug's FROM and Assembly Rework's FROM); Debug's Fact-D&R and
-    Assembly Rework's Fact-Rework both have a protected column further
-    right, so those blank the writable columns in place instead, leaving
+    row - Debug's FROM/Fact tabs and Assembly Rework's FROM);
+    Assembly Rework's Fact-Rework has a protected column further
+    right, so it blanks the writable columns in place instead, leaving
     an empty-but-present line rather than risking an APIError from a
     delete_rows() call that touches a protected range.
     """
@@ -294,13 +289,9 @@ def _decrement_or_remove_row(
     ))
 
 
-def undo_from_scan(worksheet, board: str, color, expected_period: str, expected_shift: str) -> bool:
-    """Reverse one record_from_scan event - called when an admin/owner
-    deletes a Buffer item that was scanned in the current day+shift, so
-    the FROM sheet's count doesn't silently drift out of sync with the
-    app's own list. No-op (returns False) if no matching row is found,
-    e.g. because the item is from an earlier day+shift and was never
-    passed in here to begin with, or the row was already cleaned up."""
+def _undo_debug_row(
+    worksheet, label: str, operator: str, board: str, color, expected_period: str, expected_shift: str,
+) -> bool:
     board_colour = board_colour_for(color)
     with _lock:
         all_values = worksheet.get_all_values()
@@ -312,7 +303,7 @@ def undo_from_scan(worksheet, board: str, color, expected_period: str, expected_
             if row_period != expected_period:
                 break
             if (
-                row_shift == expected_shift and row_label == "from Test" and row_operator == ""
+                row_shift == expected_shift and row_label == label and row_operator == operator
                 and row_board == board and row_colour == board_colour
             ):
                 _decrement_or_remove_row(worksheet, all_values, row_index, 7, use_delete_rows=True, blank_column_count=7)
@@ -320,30 +311,21 @@ def undo_from_scan(worksheet, board: str, color, expected_period: str, expected_
         return False
 
 
-def undo_line_activity(
-    worksheet, board: str, color, operator: str, expected_period: str, expected_shift: str,
+def undo_debug_from(worksheet, board: str, color, expected_period: str, expected_shift: str) -> bool:
+    """Reverse one record_debug_from event - called when an admin/owner
+    deletes a Buffer item that was scanned in the current day+shift, so
+    the FROM sheet's count doesn't silently drift out of sync with the
+    app's own list. No-op (returns False) if no matching row is found,
+    e.g. because the item is from an earlier day+shift, or the row was
+    already cleaned up."""
+    return _undo_debug_row(worksheet, _DEBUG_FROM_LABEL, "", board, color, expected_period, expected_shift)
+
+
+def undo_debug_fact(
+    worksheet, process: str, operator: str, board: str, color, expected_period: str, expected_shift: str,
 ) -> bool:
-    """Reverse one record_line_activity event (Debug's Fact-D&R sheet) -
-    same purpose as undo_from_scan, matched on Operator too since this
-    sheet separates lines per person. Column K is protected here, so a
-    Qty-1 row is blanked in place (A-J) rather than deleted."""
-    board_colour = board_colour_for(color)
-    with _lock:
-        all_values = worksheet.get_all_values()
-        for row_index in range(_last_real_row(all_values), 1, -1):  # 1-based rows, skip header
-            row = all_values[row_index - 1]
-            row_period, row_shift, row_label, row_operator, row_board, row_colour, _qty = (
-                row + [""] * 7
-            )[:7]
-            if row_period != expected_period:
-                break
-            if (
-                row_shift == expected_shift and row_label == "Line" and row_operator == operator
-                and row_board == board and row_colour == board_colour
-            ):
-                _decrement_or_remove_row(worksheet, all_values, row_index, 7, use_delete_rows=False, blank_column_count=10)
-                return True
-        return False
+    """Reverse one record_debug_fact event - same purpose as undo_debug_from."""
+    return _undo_debug_row(worksheet, process, operator, board, color, expected_period, expected_shift)
 
 
 # ---- Assembly Rework's own tabs, also now in "DRD buffer tracking" (see
@@ -402,6 +384,7 @@ def record_ar_buffer_scan(worksheet, from_label: str, board_text: str) -> None:
         # live on this module's other sheets, not this one specifically,
         # but the risk is identical: append_row()'s own table-end guess,
         # not _last_real_row's already-correct answer one line above).
+        _ensure_row_exists(worksheet, new_row_index)
         _write_with_retry(lambda: worksheet.update(
             range_name=f"A{new_row_index}:{end_col}{new_row_index}",
             values=[row_values],
@@ -475,7 +458,7 @@ def record_ar_fact_rework_event(
     device failed - originally for Refresh, or its current last-steps
     state for Online Repair). `operator` is the *app user who triggered
     the action* (resolved via the User sheet), not anyone named in WebDB's
-    own step history - same convention as Debug's record_line_activity.
+    own step history - same convention as Debug's record_debug_fact.
 
     Unlike every other sheet this module writes to, real data here doesn't
     sit at the tail (see _last_real_row) - append_row() would badly
@@ -511,6 +494,7 @@ def record_ar_fact_rework_event(
                 return
 
         new_row = last_real_row + 1
+        _ensure_row_exists(worksheet, new_row)
         _write_with_retry(lambda: worksheet.update(
             range_name=f"A{new_row}:H{new_row}",
             values=[[period, shift, district_to, process, operator, board_text, "", "1"]],
@@ -518,14 +502,16 @@ def record_ar_fact_rework_event(
         ))
 
 
-def undo_ar_online_repair(
-    worksheet, district_to: str, operator: str, board_text: str, expected_period: str, expected_shift: str,
+def undo_ar_fact_rework_event(
+    worksheet, district_to: str, process: str, operator: str, board_text: str,
+    expected_period: str, expected_shift: str,
 ) -> bool:
-    """Reverse one record_ar_fact_rework_event(process="Online repair")
-    event. Columns L-M are protected here, so a Qty-1 row is blanked in
-    place (A-H) rather than deleted, and - like record_ar_fact_rework_event
-    itself - real data isn't guaranteed to sit at the tail, so this scans
-    back from _last_real_row rather than len(all_values)."""
+    """Reverse one record_ar_fact_rework_event event (an Online repair, or
+    a Repair from buffer completion/MRB). Columns L-M are protected here,
+    so a Qty-1 row is blanked in place (A-H) rather than deleted, and -
+    like record_ar_fact_rework_event itself - real data isn't guaranteed
+    to sit at the tail, so this scans back from _last_real_row rather than
+    len(all_values)."""
     with _lock:
         all_values = worksheet.get_all_values()
         last_real_row = _last_real_row(all_values)
@@ -537,7 +523,7 @@ def undo_ar_online_repair(
             if row_period != expected_period:
                 break
             if (
-                row_shift == expected_shift and row_district == district_to and row_process == "Online repair"
+                row_shift == expected_shift and row_district == district_to and row_process == process
                 and row_operator == operator and row_board == board_text
             ):
                 _decrement_or_remove_row(worksheet, all_values, row_index, 8, use_delete_rows=False, blank_column_count=8)

@@ -66,25 +66,25 @@ from firestore_client import (
     update_qr_change_current,
 )
 from device_choice import load_device_choice_rules, resolve_device_choice
-from pcb_choice import load_pcb_choice_rules, resolve_board_name
+from pcb_choice import board_workcell, load_pcb_choice_rules, resolve_board_name
 from prod5_sheet import (
+    DEBUG_PROCESS_BUFFER_REPAIR,
+    DEBUG_PROCESS_LINE,
+    DEBUG_WORKCELLS,
+    debug_tab_name,
     init_ar_fact_rework_sheet,
     init_ar_prod5_from_sheet,
-    init_fact_dr_sheet,
-    init_fact_ok_sheet,
-    init_from_sheet,
+    init_debug_sheets,
     record_ar_buffer_scan,
     record_ar_fact_rework_event,
-    record_completed,
-    record_from_scan,
-    record_line_activity,
-    record_mrb,
+    record_debug_fact,
+    record_debug_from,
     shift_and_period,
     should_skip_prod5_sheet,
     undo_ar_buffer_scan,
-    undo_ar_online_repair,
-    undo_from_scan,
-    undo_line_activity,
+    undo_ar_fact_rework_event,
+    undo_debug_fact,
+    undo_debug_from,
 )
 from auto_update import apply_update_and_restart, check_for_update, download_asset
 from serial_scanner import SerialScanner, list_serial_ports
@@ -121,9 +121,7 @@ from webdb_client import (
     build_api_session,
     build_driver,
     check_assembly_rework_buffer,
-    check_assembly_rework_repaired,
     check_device_prog_main,
-    check_device_prog_main_session,
     check_pcb_qr_current,
     elapsed_since,
     fetch_pcb_qr_info,
@@ -209,19 +207,27 @@ def _save_json_cache(path: Path, value) -> None:
         pass
 
 
+def _scan_time_fields() -> dict:
+    """When a unit was scanned into Buffer - distinct from import_time
+    (WebDB's own fail time), and what decides whether deleting it still
+    falls in the current shift's FROM row."""
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    return {"scan_time": format_utc_to_gmt7(now_iso), "scan_time_iso": now_iso}
+
+
 def _pcb_choice_rules_to_jsonable(rules):
-    """pcb_choice_rules is a list of (search_text, regions, option) tuples
-    where `regions` is a set or None - neither tuples nor sets are JSON-
-    serializable, so convert both to plain lists. resolve_board_name only
-    ever does `region in regions`, which works identically on a list, so
-    nothing needs converting back on the read side."""
-    return [[search_text, list(regions) if regions is not None else None, option]
-            for search_text, regions, option in rules]
+    """pcb_choice_rules is a list of (search_text, regions, option, workcell)
+    tuples where `regions` is a set or None - neither tuples nor sets are
+    JSON-serializable, so convert both to plain lists. resolve_board_name
+    only ever does `region in regions`, which works identically on a list,
+    so nothing needs converting back on the read side."""
+    return [[search_text, list(regions) if regions is not None else None, option, workcell]
+            for search_text, regions, option, workcell in rules]
 # Shown in the window title bar (see WebdbApp.__init__) - bump this by
 # hand whenever a build is cut, since PyInstaller doesn't derive one on
 # its own. Cross-platform: Tkinter's title bar is the same call on every
 # OS this ships on.
-APP_VERSION = "V1.4.7"
+APP_VERSION = "V1.5.0"
 # Checked at every startup (see WebdbApp.__init__/_check_for_update_async) -
 # a public repo so this needs no embedded token (see auto_update.py's
 # docstring for the release/asset naming convention this expects).
@@ -641,6 +647,9 @@ def _build_and_login_driver():
     return driver
 
 
+_LOADABLE_VIEW_MODES = ("buffer", "online_repair", "completed", "mrb", "qr_change")
+
+
 class WebdbApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -671,9 +680,8 @@ class WebdbApp:
         self.role = None  # "owner" | "admin" | "user"
         self.db = None
         self.pcb_choice_rules: list = []
-        self.from_sheet = None
-        self.fact_ok_sheet = None
-        self.fact_dr_sheet = None
+        self.debug_sheets = {}
+        self._qr_check_after_load = False
         self.ar_prod5_from_sheet = None
         self.ar_fact_rework_sheet = None
         self.device_choice_rules: list = []
@@ -1138,16 +1146,7 @@ class WebdbApp:
                 executor.submit(load_operator_names, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
                 if GOOGLE_SHEET_ID else None
             )
-            # These 5 used to point at PROD5_SHEET_ID/AR_PROD5_SHEET_ID (two
-            # separate spreadsheets) - moved to GOOGLE_SHEET_ID (tabs
-            # Debug_From/Debug_Fact_D&R/Debug_D&R_Ok/AR_FROM/AR_Fact_Rework
-            # inside "DRD buffer tracking") once the company blocked bot/
-            # tool access to those two files - see prod5_sheet.py's own
-            # comment for the full story. Column layout and merge
-            # behaviour are unchanged, only the destination spreadsheet.
-            from_sheet_future = executor.submit(init_from_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
-            fact_ok_sheet_future = executor.submit(init_fact_ok_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
-            fact_dr_sheet_future = executor.submit(init_fact_dr_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
+            debug_sheets_future = executor.submit(init_debug_sheets, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
             ar_prod5_from_sheet_future = executor.submit(
                 init_ar_prod5_from_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID
             )
@@ -1244,9 +1243,16 @@ class WebdbApp:
             mrb_sheet = _resolve(mrb_sheet_future, "the MRB sheet")
             ar_mrb_sheet = _resolve(ar_mrb_sheet_future, "the Assembly Rework MRB sheet")
             qr_change_sheet = _resolve(qr_change_sheet_future, "the QR Change sheet")
-            from_sheet = _resolve(from_sheet_future, "the PROD5 VTP FROM sheet")
-            fact_ok_sheet = _resolve(fact_ok_sheet_future, "the PROD5 VTP Fact-D&R_ok sheet")
-            fact_dr_sheet = _resolve(fact_dr_sheet_future, "the PROD5 VTP Fact-D&R sheet")
+            debug_sheets = _resolve(debug_sheets_future, "the Debug FROM/Fact sheets")
+            if debug_sheets is not None:
+                missing_debug_tabs = [
+                    debug_tab_name(kind, workcell)
+                    for kind in ("from", "fact") for workcell in DEBUG_WORKCELLS
+                    if (kind, workcell) not in debug_sheets
+                ]
+                if missing_debug_tabs:
+                    sheet_warnings.append(f"Could not find sheet tab(s): {', '.join(missing_debug_tabs)}")
+            debug_sheets = debug_sheets or {}
             ar_prod5_from_sheet = _resolve(
                 ar_prod5_from_sheet_future, "the Assembly Rework PROD5 VTP FROM sheet"
             )
@@ -1262,7 +1268,7 @@ class WebdbApp:
              "ar_online_repair_sheet": ar_online_repair_sheet,
              "mrb_sheet": mrb_sheet, "ar_mrb_sheet": ar_mrb_sheet, "qr_change_sheet": qr_change_sheet,
              "pcb_choice_rules": pcb_choice_rules, "operator_names": operator_names,
-             "from_sheet": from_sheet, "fact_ok_sheet": fact_ok_sheet, "fact_dr_sheet": fact_dr_sheet,
+             "debug_sheets": debug_sheets,
              "ar_prod5_from_sheet": ar_prod5_from_sheet, "ar_fact_rework_sheet": ar_fact_rework_sheet,
              "device_choice_rules": device_choice_rules,
              "sheet_warning": "\n".join(sheet_warnings) if sheet_warnings else None,
@@ -1423,12 +1429,8 @@ class WebdbApp:
 
         button_row = ttk.Frame(self.main_frame)
         button_row.pack(fill="x", pady=(12, 0))
-        self.refresh_button = ttk.Button(
-            button_row, text="Refresh", style="Accent.TButton", command=self._on_refresh_click
-        )
-        self.refresh_button.pack(side="left", padx=(0, 8))
         self.load_button = ttk.Button(
-            button_row, text="⟳ Load", style="Secondary.TButton", command=self._on_load_buffer_click
+            button_row, text="⟳ Load", style="Accent.TButton", command=self._on_load_click
         )
         self.load_button.pack(side="left", padx=(0, 8))
         self.delete_button = ttk.Button(
@@ -1442,9 +1444,6 @@ class WebdbApp:
         }[self.view_mode])
         self._apply_tree_columns(initial_columns)
         self._refresh_tree()
-        self.refresh_button.config(
-            state="normal" if self.view_mode in ("buffer", "completed", "mrb", "qr_change") else "disabled"
-        )
         if self.view_mode in ("completed", "mrb", "qr_change"):
             self._fetch_on_demand(self.view_mode)
         self._update_delete_button_state()
@@ -1539,9 +1538,6 @@ class WebdbApp:
             }[self.view_mode])
             self._apply_tree_columns(columns)
             self._refresh_tree()
-            self.refresh_button.config(
-                state="normal" if self.view_mode in ("buffer", "completed", "mrb", "qr_change") else "disabled"
-            )
             if self.view_mode in ("completed", "mrb"):
                 # Mode-split (unlike qr_change, a single shared collection) -
                 # the list just repointed to a different underlying
@@ -1569,11 +1565,9 @@ class WebdbApp:
         if mode == "chart":
             self._render_chart()
             self.chart_frame.pack(fill="both", expand=True)
-            self.refresh_button.config(state="disabled")
         elif mode == "summary":
             self._render_summary_report()
             self.summary_frame.pack(fill="both", expand=True)
-            self.refresh_button.config(state="disabled")
         else:
             self.content_frame.pack(fill="both", expand=True)
             columns = self._columns_for_mode({
@@ -1582,7 +1576,6 @@ class WebdbApp:
             }[mode])
             self._apply_tree_columns(columns)
             self._refresh_tree()
-            self.refresh_button.config(state="normal" if mode in ("buffer", "completed", "mrb", "qr_change") else "disabled")
             if mode in ("completed", "mrb", "qr_change"):
                 self._fetch_on_demand(mode)
         self._update_delete_button_state()
@@ -2296,9 +2289,6 @@ class WebdbApp:
     def _set_busy(self, busy: bool, message: str = ""):
         state = "disabled" if busy else "normal"
         self.scan_entry.config(state=state)
-        self.refresh_button.config(
-            state=state if self.view_mode in ("buffer", "completed", "mrb", "qr_change") else "disabled"
-        )
         self.reconnect_button.config(state=state)
         self._update_delete_button_state(busy=busy)
         if message:
@@ -2393,13 +2383,11 @@ class WebdbApp:
             and self._can_delete()
         )
         self.delete_button.config(state="normal" if can_act else "disabled")
-        # Buffer has no permanent Firestore listener anymore (see
-        # _subscribe_mode_listeners) - this is the only way to pull in
-        # other operators' scans, so it's enabled independently of
-        # _can_delete (every viewer needs it, not just editors) - same for
-        # Online Repair, which has no permanent listener either now.
+        # No list view keeps a live Firestore listener, so Load is the only
+        # way to pull in other operators' changes - enabled for every
+        # viewer, not just those allowed to delete.
         self.load_button.config(
-            state="normal" if not busy and self.view_mode in ("buffer", "online_repair") else "disabled"
+            state="normal" if not busy and self.view_mode in _LOADABLE_VIEW_MODES else "disabled"
         )
 
     # ---- scanning ----
@@ -2470,10 +2458,9 @@ class WebdbApp:
             return
         if self.view_mode == "online_repair":
             # A QR still sitting in Buffer means this unit is being
-            # confirmed fixed right now - complete it the same way a
-            # passing Buffer Refresh would, instead of logging a separate,
-            # unlinked Online Repair entry alongside an untouched Buffer
-            # row (see _complete_buffer_from_online_repair).
+            # confirmed fixed right now - complete it instead of logging a
+            # separate, unlinked Online Repair entry alongside an untouched
+            # Buffer row (see _complete_buffer_from_online_repair).
             if any(d["qr"] == qr for d in self.devices):
                 self._complete_buffer_from_online_repair(qr)
                 self.scan_entry.focus_set()
@@ -2850,10 +2837,41 @@ class WebdbApp:
         threading.Thread(target=log_sheet_write_failure, args=(self.db, failure), daemon=True).start()
         self.result_queue.put(("sheet_write_failed", {"qr": qr, "sheet": sheet_label}))
 
+    def _debug_workcell(self, qr: str, board: str) -> str:
+        workcell = board_workcell(self.pcb_choice_rules, board)
+        if workcell in DEBUG_WORKCELLS:
+            return workcell
+        # Scheduled, not shown inline: every caller shows its own result
+        # toast right after this, in the same spot, which would cover it.
+        self.root.after(300, lambda: self._show_toast(
+            f"{qr}: no PROD/FIRE/VIDEO Type for \"{board}\" in Buffer file - PCB choice - logged to PROD.",
+            kind="error", duration_ms=6000,
+        ))
+        return "PROD"
+
+    def _write_debug_row(self, kind: str, qr: str, raw_board_name, board: str, color,
+                         process: str = "", operator: str = "") -> None:
+        """Log one Debug event to Debug_FROM_<Type> (kind="from", buffer
+        income) or Debug_Fact_<Type> (kind="fact", repair out; process is
+        "Line" or "Buffer Repair"), picking the tab by the board's Type."""
+        if should_skip_prod5_sheet(raw_board_name):
+            return
+        workcell = self._debug_workcell(qr, board)
+        sheet_label = debug_tab_name(kind, workcell)
+        worksheet = self.debug_sheets.get((kind, workcell))
+        if worksheet is None:
+            self._log_sheet_unavailable(qr, sheet_label)
+        elif kind == "from":
+            self._write_prod5_row(record_debug_from, (worksheet, board, color, workcell), qr, sheet_label)
+        else:
+            self._write_prod5_row(
+                record_debug_fact, (worksheet, process, operator, board, color, workcell), qr, sheet_label,
+            )
+
     def _write_prod5_row(self, write_fn, args, qr: str, sheet_label: str) -> None:
-        """Run one PROD5 Google Sheet write (record_from_scan/record_mrb/
-        record_line_activity/record_ar_buffer_scan/record_ar_fact_rework_event/
-        record_completed, or an undo_* reversal) on a background thread,
+        """Run one PROD5 Google Sheet write (record_debug_from/
+        record_debug_fact/record_ar_buffer_scan/record_ar_fact_rework_event,
+        or an undo_* reversal) on a background thread,
         same as before - but unlike a bare `threading.Thread(target=write_fn,
         ...).start()`, an exception here no longer vanishes silently.
 
@@ -2990,6 +3008,7 @@ class WebdbApp:
             "attempt_count": result.get("attempt_count"),
             "defect": result["defect_description"] or "No info",
             "color": result.get("color"),
+            **_scan_time_fields(),
         }
         self._write_firestore_record(add_device, (self.db, device, self._devices_collection), qr, "Buffer")
         if self.sheet:
@@ -3008,13 +3027,8 @@ class WebdbApp:
         # This FROM sheet is Debug's own PROD5 VTP spreadsheet (categorized
         # by PCB debug rules) - Assembly Rework writes to its own separate
         # sheet instead (see _on_ar_scan_result), never to this one.
-        if self.app_mode == "debug" and not should_skip_prod5_sheet(result.get("board_name")):
-            if self.from_sheet:
-                self._write_prod5_row(
-                    record_from_scan, (self.from_sheet, device["board"], result.get("color")), qr, "FROM"
-                )
-            else:
-                self._log_sheet_unavailable(qr, "FROM")
+        if self.app_mode == "debug":
+            self._write_debug_row("from", qr, result.get("board_name"), device["board"], result.get("color"))
 
     def _on_ar_scan_result(self, result):
         """Assembly Rework's buffer-income result handler - counterpart to
@@ -3054,6 +3068,7 @@ class WebdbApp:
             "import_time": format_utc_to_gmt7(result.get("failed_step_time")),
             "import_time_iso": result.get("failed_step_time"),
             "defect": from_label,
+            **_scan_time_fields(),
         }
         self._write_firestore_record(add_device, (self.db, device, self._devices_collection), qr, "Buffer")
         if self.sheet:
@@ -3204,12 +3219,10 @@ class WebdbApp:
                     (self.ar_fact_rework_sheet, district_to, "Online repair", operator, record["board"]),
                     qr, "Fact-Rework",
                 )
-        elif self.fact_dr_sheet and not should_skip_prod5_sheet(info.get("board_name")):
-            operator = self.operator_names.get(self.username, self.username)
-            self._write_prod5_row(
-                record_line_activity,
-                (self.fact_dr_sheet, record["board"], info.get("color"), operator),
-                qr, "Fact-D&R",
+        else:
+            self._write_debug_row(
+                "fact", qr, info.get("board_name"), record["board"], info.get("color"),
+                process=DEBUG_PROCESS_LINE, operator=self.operator_names.get(self.username, self.username),
             )
         queue_note = "" if in_queue else " Not found in queue."
         self._show_toast(f"{qr}: repair logged.{queue_note}", kind="info" if in_queue else "error")
@@ -3279,6 +3292,11 @@ class WebdbApp:
             defect = info.get("defect_description") or "No info"
             self._maybe_flag_permanent_repair_for_qr_change(qr, info)
         now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        in_buffer = any(d["qr"] == qr for d in self.devices)
+        if is_ar:
+            process = "Repair from buffer" if in_buffer else ""
+        else:
+            process = DEBUG_PROCESS_BUFFER_REPAIR if in_buffer else DEBUG_PROCESS_LINE
         record = {
             "qr": qr,
             "board": resolved_board,
@@ -3287,6 +3305,7 @@ class WebdbApp:
             "debug_operator": self.username,
             "defect": defect,
             "color": info.get("color"),
+            "process": process,
         }
         # MRB isn't kept on a live listener anymore (see the on-demand
         # fetch section) - update the local list optimistically so this
@@ -3305,13 +3324,19 @@ class WebdbApp:
             sync_mrb_upserted, (record,), qr, "mrb",
         )
         # MRB is a terminal state reached independently of Completed, so
-        # this never routes through add_completed_device - but the PROD5
-        # sheet write (Fact-D&R_ok/Fact-Rework) tracks units actually
-        # moving OUT of the buffer via MRB, so it (and the Buffer removal
-        # itself) only happens when this QR is genuinely sitting in Buffer
-        # right now. A QR that was never buffered still gets logged to the
-        # MRB list above, just without touching Buffer or the PROD5 sheet.
-        if any(d["qr"] == qr for d in self.devices):
+        # this never routes through add_completed_device. The Buffer
+        # removal (and Assembly Rework's Fact-Rework write, which tracks
+        # units moving OUT of the buffer) only happens when this QR is
+        # genuinely sitting in Buffer right now.
+        if not is_ar:
+            # Debug logs every MRB unit to its Fact sheet - as Buffer
+            # Repair if it was sitting in Buffer, otherwise straight off
+            # the Line.
+            self._write_debug_row(
+                "fact", qr, info.get("board_name"), record["board"], info.get("color"),
+                process=process, operator=self.operator_names.get(self.username, self.username),
+            )
+        if in_buffer:
             threading.Thread(
                 target=delete_devices, args=(self.db, [qr], self._devices_collection), daemon=True
             ).start()
@@ -3327,18 +3352,11 @@ class WebdbApp:
                     operator = self.operator_names.get(self.username, self.username)
                     self._write_prod5_row(
                         record_ar_fact_rework_event,
-                        (self.ar_fact_rework_sheet, "MRB", "Repair from buffer", operator, record["board"]),
+                        (self.ar_fact_rework_sheet, "MRB", process, operator, record["board"]),
                         qr, "Fact-Rework",
                     )
                 else:
                     self._log_sheet_unavailable(qr, "Fact-Rework")
-            elif not should_skip_prod5_sheet(info.get("board_name")):
-                if self.fact_ok_sheet:
-                    self._write_prod5_row(
-                        record_mrb, (self.fact_ok_sheet, record["board"], info.get("color")), qr, "Fact-D&R_ok"
-                    )
-                else:
-                    self._log_sheet_unavailable(qr, "Fact-D&R_ok")
         if is_ar and not resolved_board:
             self._show_toast(
                 f"{qr}: sent to MRB, but no matching Device choice rule for "
@@ -3481,10 +3499,12 @@ class WebdbApp:
             sheet_delete_fn = sync_device_removed
             sheet_deletes = [(qr, (qr,)) for qr in selected_ids]
         elif self.view_mode == "completed":
+            removed_items = [d for d in self.completed_devices if d["qr"] in selected_ids]
             self.completed_devices = [d for d in self.completed_devices if d["qr"] not in selected_ids]
             sheet_delete_fn = sync_completed_removed
             sheet_deletes = [(qr, (qr,)) for qr in selected_ids]
         elif self.view_mode == "mrb":
+            removed_items = [d for d in self.mrb_devices if d["qr"] in selected_ids]
             self.mrb_devices = [d for d in self.mrb_devices if d["qr"] not in selected_ids]
             sheet_delete_fn = sync_mrb_removed
             sheet_deletes = [(qr, (qr,)) for qr in selected_ids]
@@ -3530,7 +3550,7 @@ class WebdbApp:
 
     def _undo_sheet_entries_for_delete(self, view_mode, app_mode, removed_items):
         """Best-effort companion to _do_delete: when a deleted Buffer/Online
-        Repair item's own scan timestamp still falls in the CURRENT
+        Repair/Completed/MRB item's own scan timestamp still falls in the CURRENT
         day+shift, remove its matching Qty-1 from the relevant PROD5 sheet
         too (or delete/blank that line if Qty would hit 0) - so the sheet's
         running count doesn't silently drift from what the app still shows.
@@ -3541,46 +3561,59 @@ class WebdbApp:
         delete itself, so every per-item error is swallowed."""
         now_gmt7 = dt.datetime.now(dt.timezone.utc).astimezone(GMT7)
         expected_shift, expected_period = shift_and_period(now_gmt7)
+        time_field = {
+            # Buffer rows saved before Scan Time existed only have WebDB's fail time.
+            "buffer": lambda item: item.get("scan_time_iso") or item.get("import_time_iso"),
+            "online_repair": lambda item: item.get("repair_time_iso"),
+            "completed": lambda item: item.get("complete_time_iso"),
+            "mrb": lambda item: item.get("mrb_time_iso"),
+        }.get(view_mode)
+        if time_field is None:
+            return
+        is_ar = app_mode == "assembly_rework"
         for item in removed_items:
             try:
-                if view_mode == "buffer":
-                    item_local = _parse_iso_to_gmt7(item.get("import_time_iso"))
-                    if item_local is None:
-                        continue
-                    if shift_and_period(item_local) != (expected_shift, expected_period):
-                        continue
-                    if app_mode == "assembly_rework":
+                item_local = _parse_iso_to_gmt7(time_field(item))
+                if item_local is None or shift_and_period(item_local) != (expected_shift, expected_period):
+                    continue
+                raw_operator = item.get("debug_operator")
+                operator = self.operator_names.get(raw_operator, raw_operator)
+                board, color = item.get("board"), item.get("color")
+                if is_ar:
+                    defect = item.get("defect") or ""
+                    if view_mode == "buffer":
                         if self.ar_prod5_from_sheet:
                             undo_ar_buffer_scan(
-                                self.ar_prod5_from_sheet, item.get("defect"), item.get("board"),
-                                expected_period, expected_shift,
+                                self.ar_prod5_from_sheet, item.get("defect"), board, expected_period, expected_shift,
                             )
-                    elif self.from_sheet:
-                        undo_from_scan(
-                            self.from_sheet, item.get("board"), item.get("color"),
-                            expected_period, expected_shift,
-                        )
-                elif view_mode == "online_repair":
-                    item_local = _parse_iso_to_gmt7(item.get("repair_time_iso"))
-                    if item_local is None:
                         continue
-                    if shift_and_period(item_local) != (expected_shift, expected_period):
-                        continue
-                    raw_operator = item.get("debug_operator")
-                    operator = self.operator_names.get(raw_operator, raw_operator)
-                    if app_mode == "assembly_rework":
-                        from_label = item.get("defect")
-                        if self.ar_fact_rework_sheet and from_label:
-                            district_to = "QC" if "QC" in from_label else "LONG"
-                            undo_ar_online_repair(
-                                self.ar_fact_rework_sheet, district_to, operator, item.get("board"),
-                                expected_period, expected_shift,
-                            )
-                    elif self.fact_dr_sheet:
-                        undo_line_activity(
-                            self.fact_dr_sheet, item.get("board"), item.get("color"), operator,
-                            expected_period, expected_shift,
+                    if view_mode == "online_repair":
+                        args = ("QC" if "QC" in defect else "LONG", "Online repair") if defect else None
+                    elif view_mode == "completed":
+                        args = ("QC" if "QC" in defect else "LONG", "Repair from buffer")
+                    else:  # mrb - only logged to Fact-Rework when it came out of Buffer
+                        args = ("MRB", "Repair from buffer") if item.get("process") == "Repair from buffer" else None
+                    if args and self.ar_fact_rework_sheet:
+                        undo_ar_fact_rework_event(
+                            self.ar_fact_rework_sheet, *args, operator, board, expected_period, expected_shift,
                         )
+                    continue
+                workcell = board_workcell(self.pcb_choice_rules, board) or "PROD"
+                if view_mode == "buffer":
+                    worksheet = self.debug_sheets.get(("from", workcell))
+                    if worksheet:
+                        undo_debug_from(worksheet, board, color, expected_period, expected_shift)
+                    continue
+                process = {
+                    "online_repair": DEBUG_PROCESS_LINE,
+                    "completed": DEBUG_PROCESS_BUFFER_REPAIR,
+                    "mrb": item.get("process"),
+                }[view_mode]
+                worksheet = self.debug_sheets.get(("fact", workcell))
+                if worksheet and process:
+                    undo_debug_fact(
+                        worksheet, process, operator, board, color, expected_period, expected_shift,
+                    )
             except Exception as exc:  # noqa: BLE001 - best-effort, must never block/undo the delete itself
                 # Previously swallowed with no trace at all - now at least
                 # logged centrally (same precedent as log_lookup_failure/
@@ -3607,8 +3640,8 @@ class WebdbApp:
     # or not anyone actually has that tab open. Instead, each is fetched
     # once on demand - when its tab is opened, when switching Debug/
     # Assembly Rework mode while it's showing (Completed/MRB only - QR
-    # Change is a single shared collection, not mode-split), and via its
-    # own Refresh button - and the Google Sheet mirror + local list are
+    # Change is a single shared collection, not mode-split), and via the
+    # Load button - and the Google Sheet mirror + local list are
     # both refreshed from that same read right after any write.
     def _on_demand_collection(self, mode):
         if mode == "completed":
@@ -3631,9 +3664,8 @@ class WebdbApp:
         """Load the current Completed/MRB/QR Change list from its Google
         Sheet mirror instead of a Firestore list_devices() read - same
         "read via the sheet, not Firestore" move as Buffer's Load button
-        (see _load_buffer_from_sheet), just triggered by opening the tab
-        (or Refresh) here instead of a dedicated button, since these views
-        were already on-demand rather than live-listened."""
+        (see _load_buffer_from_sheet), triggered by opening the tab or by
+        Load."""
         sheet = self._on_demand_sheet(mode)
         read_fn = self._on_demand_read_fn(mode)
         if sheet is None or read_fn is None:
@@ -3734,13 +3766,17 @@ class WebdbApp:
 
         threading.Thread(target=_run, daemon=True).start()
 
-    def _on_load_buffer_click(self):
-        """Shared "Load" button for both Buffer and Online Repair - see
-        _update_delete_button_state for where it's enabled/disabled."""
+    def _on_load_click(self):
+        """Reload the current list view. In QR Change, the reload is
+        followed by the WebDB check for changed paper QRs (see
+        _do_qr_change_refresh)."""
         if self.view_mode == "online_repair":
             self._load_online_repairs_from_sheet(self.app_mode, show_busy=True)
-        else:
+        elif self.view_mode == "buffer":
             self._load_buffer_from_sheet(self.app_mode, show_busy=True)
+        elif self.view_mode in ("completed", "mrb", "qr_change"):
+            self._qr_check_after_load = self.view_mode == "qr_change"
+            self._fetch_on_demand(self.view_mode)
 
     def _on_buffer_loaded(self, data):
         self._set_busy(False)
@@ -3772,251 +3808,15 @@ class WebdbApp:
                 self._apply_current_sort()
                 self._refresh_tree()
 
-    # ---- refresh ----
-    def _on_refresh_click(self):
-        if self.view_mode == "qr_change":
-            if not self.qr_changes:
-                messagebox.showinfo("Notice", "The list is empty.")
-                return
-            self._set_busy(True, "Checking for QR changes...")
-            threading.Thread(target=self._do_qr_change_refresh, daemon=True).start()
-            return
-        if self.view_mode in ("completed", "mrb"):
-            self._fetch_on_demand(self.view_mode)
-            return
-        if not self.devices:
-            messagebox.showinfo("Notice", "The list is empty.")
-            return
-        self._set_busy(True, "Checking the list...")
-        threading.Thread(target=self._do_refresh, daemon=True).start()
-
-    def _do_refresh(self):
-        # Build the API session (a Selenium cookie round-trip) just once,
-        # under the lock, then release it - checking N devices one at a
-        # time, each rebuilding its own session and waiting on its own HTTP
-        # round-trip, was the main reason Refresh got slower as the buffer
-        # grew. The actual per-device lookups are plain HTTP calls against
-        # the extracted session, not the Selenium driver, so they can run
-        # concurrently without touching self.driver at all.
-        with self.lock:
-            session = build_api_session(self.driver)
-        devices_snapshot = list(self.devices)
-        is_ar = self.app_mode == "assembly_rework"
-
-        def _make_check(sess):
-            def _check(device):
-                try:
-                    if is_ar:
-                        # Assembly Rework's own condition (see
-                        # check_assembly_rework_repaired): a successful
-                        # Repair *and* a successful ASM logged after the
-                        # device originally failed LongTest/TestRoom/QC -
-                        # not Prog Main.
-                        repaired, diagnostics = check_assembly_rework_repaired(
-                            sess, BASE_URL, device["qr"], device.get("import_time_iso")
-                        )
-                        return device, repaired, diagnostics, None
-                    result = check_device_prog_main_session(sess, BASE_URL, device["qr"])
-                    return device, result, result.get("lookup_diagnostics"), None
-                except Exception as exc:  # noqa: BLE001
-                    return device, None, None, str(exc)
-            return _check
-
-        def _run_batch(sess, batch):
-            passed_here, needs_retry_here, errors_here, permanent_repair_here = [], [], [], []
-            with ThreadPoolExecutor(max_workers=8) as executor:
-                for device, result, diagnostics, error in executor.map(_make_check(sess), batch):
-                    if error:
-                        errors_here.append((device["qr"], error))
-                        continue
-                    if diagnostics:
-                        # The board lookup itself came up empty after every
-                        # retry (see _lookup_board) - a "not passed"/"not
-                        # repaired" result built on that isn't trustworthy
-                        # (the underlying WebDB session may have silently
-                        # expired), so don't treat it as a real negative
-                        # yet - retry this device once after a re-login.
-                        needs_retry_here.append(device)
-                        continue
-                    if is_ar:
-                        if result:
-                            passed_here.append({"qr": device["qr"]})
-                    elif result.get("passed_last_attempt"):
-                        passed_here.append({
-                            "qr": device["qr"],
-                            "last_time": result.get("last_time"),
-                            "debug_operator": result.get("debug_operator"),
-                            "complete_time": result.get("complete_time"),
-                            "color": result.get("color"),
-                            "board_name": result.get("board_name"),
-                        })
-                    elif result.get("permanent_repairs_found"):
-                        # Still sitting in Buffer (didn't pass), but WebDB
-                        # now shows this PCB has been permanently repaired -
-                        # see _maybe_flag_permanent_repair_for_qr_change.
-                        permanent_repair_here.append({
-                            "qr": device["qr"],
-                            "pcb_qr": result.get("pcb_qr"),
-                            "board_name": result.get("board_name"),
-                            "region": result.get("region"),
-                            "permanent_repairs_found": True,
-                        })
-            return passed_here, needs_retry_here, errors_here, permanent_repair_here
-
-        passed, needs_retry, errors, permanent_repairs = _run_batch(session, devices_snapshot)
-
-        if needs_retry:
-            with self.lock:
-                self._relogin_webdb_locked()
-                session = build_api_session(self.driver)
-            retry_passed, still_failing, retry_errors, retry_permanent_repairs = _run_batch(session, needs_retry)
-            passed.extend(retry_passed)
-            errors.extend(retry_errors)
-            permanent_repairs.extend(retry_permanent_repairs)
-            for device in still_failing:
-                threading.Thread(
-                    target=log_lookup_failure,
-                    args=(self.db, {
-                        "qr": device["qr"], "username": self.username, "app_mode": self.app_mode,
-                        "context": "refresh", "time": dt.datetime.now(dt.timezone.utc).isoformat(),
-                        "attempts": [{"note": "still failing after relogin retry during refresh"}],
-                    }),
-                    daemon=True,
-                ).start()
-                # Previously silent to the operator (Firestore log only) -
-                # a device stuck here looks identical to one that's
-                # genuinely just not repaired yet, with nothing on screen
-                # to say otherwise. Surface it through the same "Some
-                # devices failed to check" warning as any other error so
-                # it's visibly distinct from "not repaired", not silently
-                # dropped.
-                errors.append((device["qr"], "Could not verify (WebDB unreachable after retry) - try Refresh again"))
-
-        self.result_queue.put((
-            "refresh_result", {"passed": passed, "errors": errors, "permanent_repairs": permanent_repairs},
-        ))
-
-    def _on_refresh_result(self, data):
-        self._set_busy(False)
-        devices_collection = self._devices_collection
-        completed_collection = self._completed_collection
-        is_ar = self.app_mode == "assembly_rework"
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        ar_operator = self.operator_names.get(self.username, self.username)
-        to_delete = []
-        completed_now = []
-        for item in data["passed"]:
-            qr = item["qr"]
-            original = next((d for d in self.devices if d["qr"] == qr), {})
-            if is_ar:
-                completed_device = {
-                    "qr": qr,
-                    "board": original.get("board", ""),
-                    "import_time": original.get("import_time", ""),
-                    "import_time_iso": original.get("import_time_iso"),
-                    "defect": original.get("defect", ""),
-                    "complete_time": format_utc_to_gmt7(now_iso),
-                    "complete_time_iso": now_iso,
-                    "debug_operator": ar_operator,
-                }
-            else:
-                completed_device = {
-                    "qr": qr,
-                    "board": original.get("board", ""),
-                    "import_time": original.get("import_time", ""),
-                    "import_time_iso": original.get("import_time_iso"),
-                    "attempt_count": original.get("attempt_count"),
-                    "defect": original.get("defect", ""),
-                    "complete_time": format_utc_to_gmt7(item.get("complete_time")),
-                    "complete_time_iso": item.get("complete_time"),
-                    "debug_operator": item.get("debug_operator") or "No info",
-                }
-            if is_ar:
-                if self.ar_fact_rework_sheet:
-                    # "From QC" -> "QC", "From Long Test" -> "LONG" (the
-                    # buffer-income defect label, reversed back to Fact-
-                    # Rework's District-to vocabulary).
-                    district_to = "QC" if "QC" in (original.get("defect") or "") else "LONG"
-                    self._write_prod5_row(
-                        record_ar_fact_rework_event,
-                        (
-                            self.ar_fact_rework_sheet, district_to, "Repair from buffer",
-                            ar_operator, completed_device["board"],
-                        ),
-                        qr, "Fact-Rework",
-                    )
-                else:
-                    self._log_sheet_unavailable(qr, "Fact-Rework")
-            elif not should_skip_prod5_sheet(item.get("board_name")):
-                if self.fact_ok_sheet:
-                    self._write_prod5_row(
-                        record_completed,
-                        (self.fact_ok_sheet, completed_device["board"], item.get("color")),
-                        qr, "Fact-D&R_ok",
-                    )
-                else:
-                    self._log_sheet_unavailable(qr, "Fact-D&R_ok")
-            to_delete.append(qr)
-            self.checked_qrs.discard(qr)
-            completed_now.append(completed_device)
-        if to_delete:
-            threading.Thread(
-                target=delete_devices, args=(self.db, to_delete, devices_collection), daemon=True
-            ).start()
-            if self.sheet:
-                for qr in to_delete:
-                    self._write_prod5_row(sync_device_removed, (self.sheet, qr), qr, "buffer")
-            # See _on_scan_result's matching comment - no permanent Buffer
-            # listener anymore, so this batch's own removals need an
-            # explicit local update.
-            self.devices = [d for d in self.devices if d["qr"] not in to_delete]
-            if self.view_mode == "buffer":
-                self._apply_current_sort()
-                self._refresh_tree()
-        if completed_now:
-            # Completed has no permanent listener (see the on-demand fetch
-            # section) - each device in this batch is written to Firestore
-            # and its own row synced to the sheet in one pass, on one
-            # background thread (not one thread per device, to keep this
-            # batch's writes ordered rather than racing each other).
-            completed_sheet = self.completed_sheet
-
-            def _write_all(devices=list(completed_now), db=self.db, collection=completed_collection, sheet=completed_sheet):
-                for device in devices:
-                    add_completed_device(db, device, collection)
-                    if sheet is not None:
-                        try:
-                            sync_completed_upserted(sheet, device)
-                        except Exception as exc:  # noqa: BLE001
-                            failure = {
-                                "qr": device.get("qr"), "username": self.username, "app_mode": self.app_mode,
-                                "sheet": "completed", "time": dt.datetime.now(dt.timezone.utc).isoformat(),
-                                "error": f"{type(exc).__name__}: {exc}",
-                            }
-                            threading.Thread(
-                                target=log_sheet_write_failure, args=(self.db, failure), daemon=True
-                            ).start()
-
-            threading.Thread(target=_write_all, daemon=True).start()
-            self._show_completed_notification(completed_now)
-        for item in data.get("permanent_repairs", []):
-            self._maybe_flag_permanent_repair_for_qr_change(item["qr"], item)
-        if data["errors"]:
-            msg = "\n".join(f"{qr}: {err}" for qr, err in data["errors"])
-            messagebox.showwarning("Some devices failed to check", msg)
-
     def _complete_buffer_from_online_repair(self, qr):
         """Scanning a QR in Online Repair mode that's currently sitting in
-        Buffer means the operator is confirming it right there and then -
-        treat it exactly like a Buffer Refresh completion for this one
-        device (see _on_refresh_result) instead of ALSO logging a separate
-        Online Repair entry, so the same physical unit never ends up
-        listed in both places at once with no link between them.
+        Buffer is how a buffered unit gets completed - it moves Buffer ->
+        Completed and is logged as a buffer repair, instead of ALSO logging
+        a separate Online Repair entry, so the same physical unit never
+        ends up listed in both places at once with no link between them.
 
         Reuses the existing Buffer row's own data (board/defect/
-        import_time) rather than doing a fresh WebDB lookup - scanning it
-        here already commits to "this one just came back fixed", the same
-        way a passing Refresh does.
+        import_time/color) rather than doing a fresh WebDB lookup.
         """
         original = next((d for d in self.devices if d["qr"] == qr), None)
         if original is None:
@@ -4036,6 +3836,7 @@ class WebdbApp:
             "complete_time": format_utc_to_gmt7(now_iso),
             "complete_time_iso": now_iso,
             "debug_operator": operator,
+            "color": original.get("color"),
         }
         if not is_ar:
             completed_device["attempt_count"] = original.get("attempt_count")
@@ -4053,15 +3854,11 @@ class WebdbApp:
                 )
             else:
                 self._log_sheet_unavailable(qr, "Fact-Rework")
-        elif not should_skip_prod5_sheet(original.get("board_name")):
-            if self.fact_ok_sheet:
-                self._write_prod5_row(
-                    record_completed,
-                    (self.fact_ok_sheet, completed_device["board"], original.get("color")),
-                    qr, "Fact-D&R_ok",
-                )
-            else:
-                self._log_sheet_unavailable(qr, "Fact-D&R_ok")
+        else:
+            self._write_debug_row(
+                "fact", qr, original.get("board_name"), completed_device["board"], original.get("color"),
+                process=DEBUG_PROCESS_BUFFER_REPAIR, operator=operator,
+            )
 
         self.checked_qrs.discard(qr)
 
@@ -4157,8 +3954,8 @@ class WebdbApp:
             self._show_toast("No QR changes detected.", kind="info")
 
     def _show_completed_notification(self, completed_devices):
-        """Read-only popup listing every device just moved to Completed by a
-        refresh - informational only, no selection/actions available."""
+        """Read-only popup listing the device(s) just moved to Completed -
+        informational only, no selection/actions available."""
         window = tk.Toplevel(self.root)
         window.title("Devices Completed")
         window.configure(bg=BG)
@@ -4531,9 +4328,7 @@ class WebdbApp:
         self.qr_change_sheet = None
         self.pcb_choice_rules = []
         self.operator_names = {}
-        self.from_sheet = None
-        self.fact_ok_sheet = None
-        self.fact_dr_sheet = None
+        self.debug_sheets = {}
         self.ar_prod5_from_sheet = None
         self.ar_fact_rework_sheet = None
         self.device_choice_rules = []
@@ -4627,9 +4422,7 @@ class WebdbApp:
                 self.qr_change_sheet = data["qr_change_sheet"]
                 self.pcb_choice_rules = data["pcb_choice_rules"]
                 self.operator_names = data["operator_names"]
-                self.from_sheet = data["from_sheet"]
-                self.fact_ok_sheet = data["fact_ok_sheet"]
-                self.fact_dr_sheet = data["fact_dr_sheet"]
+                self.debug_sheets = data["debug_sheets"]
                 self.ar_prod5_from_sheet = data["ar_prod5_from_sheet"]
                 self.ar_fact_rework_sheet = data["ar_fact_rework_sheet"]
                 self.device_choice_rules = data["device_choice_rules"]
@@ -4741,6 +4534,12 @@ class WebdbApp:
                     self._refresh_tree()
                     self._refresh_summary()
                 self._update_delete_button_state()
+                if mode == "qr_change" and self._qr_check_after_load and self.qr_changes:
+                    self._qr_check_after_load = False
+                    self._set_busy(True, "Checking for QR changes...")
+                    threading.Thread(target=self._do_qr_change_refresh, daemon=True).start()
+            if mode == "qr_change":
+                self._qr_check_after_load = False
         elif kind == "chart_history_result":
             data = item[1]
             stale = (
@@ -4798,8 +4597,6 @@ class WebdbApp:
             self._on_qr_change_scan_result(item[1])
         elif kind == "qr_change_refresh_result":
             self._on_qr_change_refresh_result(item[1])
-        elif kind == "refresh_result":
-            self._on_refresh_result(item[1])
         elif kind == "reconnect_result":
             self._set_busy(False)
             if item[1]:

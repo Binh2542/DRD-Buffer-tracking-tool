@@ -12,23 +12,39 @@ def load_pcb_choice_rules(key_path, sheet_id):
     """Load the Board Name/Component Version -> Option lookup rules from the
     "Buffer file - PCB choice" tab.
 
-    Each rule is (search_text, regions, option): `search_text` is matched as
-    a substring against the raw board_name/component_version the site
-    returns; `regions` is the set of region codes the row applies to, or
-    None if it applies to every region (blank Region column).
+    Each rule is (search_text, regions, option, workcell): `search_text` is
+    matched as a substring against the raw board_name/component_version the
+    site returns; `regions` is the set of region codes the row applies to,
+    or None if it applies to every region (blank Region column); `workcell`
+    is the Type column (PROD/FIRE/VIDEO), "" if blank.
+
+    Rows with an Option and Type but no search text can never be matched
+    by resolve_board_name, but are still kept so board_workcell can find
+    their Type.
     """
     rows = call_with_retry(_fetch_rows, key_path, sheet_id)[1:]  # skip header row
     rules = []
     for row in rows:
-        search_text, region_cell, option = (row + ["", "", ""])[:3]
+        search_text, region_cell, option, workcell = (row + ["", "", "", ""])[:4]
         search_text = search_text.strip()
         option = option.strip()
-        if not search_text or not option:
+        workcell = workcell.strip().upper()
+        if not option or not (search_text or workcell):
             continue
         region_cell = region_cell.strip()
         regions = {r.strip() for r in region_cell.split(",") if r.strip()} if region_cell else None
-        rules.append((search_text, regions, option))
+        rules.append((search_text, regions, option, workcell))
     return rules
+
+
+def board_workcell(rules, board):
+    """The Type (PROD/FIRE/VIDEO) of a resolved board Option, or None if no
+    rule has that Option with a Type filled in. Rules loaded from an older
+    on-disk cache have no 4th element and so never match."""
+    for rule in rules:
+        if len(rule) > 3 and rule[2] == board and rule[3]:
+            return rule[3]
+    return None
 
 
 _EXACT_MATCH_PREFIXES = ("EM4", "EM2")
@@ -63,7 +79,9 @@ def resolve_board_name(rules, raw_text, region):
         return raw_text
     exact_only = raw_text.startswith(_EXACT_MATCH_PREFIXES)
     universal_option = None
-    for search_text, regions, option in rules:
+    for search_text, regions, option, *_ in rules:
+        if not search_text:
+            continue
         matches = raw_text == search_text if exact_only else search_text in raw_text
         if not matches:
             continue
