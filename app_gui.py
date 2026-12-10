@@ -65,15 +65,17 @@ from firestore_client import (
     set_queue_account_department,
     update_qr_change_current,
 )
-from device_choice import load_device_choice_rules, resolve_device_choice
+from device_choice import device_workcell, load_device_choice_rules, resolve_device_choice
 from pcb_choice import board_workcell, load_pcb_choice_rules, resolve_board_name
 from prod5_sheet import (
+    AR_PROCESS_BUFFER_REPAIR,
+    AR_PROCESS_ONLINE_REPAIR,
     DEBUG_PROCESS_BUFFER_REPAIR,
     DEBUG_PROCESS_LINE,
-    DEBUG_WORKCELLS,
+    WORKCELLS,
+    ar_tab_name,
     debug_tab_name,
-    init_ar_fact_rework_sheet,
-    init_ar_prod5_from_sheet,
+    init_ar_sheets,
     init_debug_sheets,
     record_ar_buffer_scan,
     record_ar_fact_rework_event,
@@ -227,7 +229,7 @@ def _pcb_choice_rules_to_jsonable(rules):
 # hand whenever a build is cut, since PyInstaller doesn't derive one on
 # its own. Cross-platform: Tkinter's title bar is the same call on every
 # OS this ships on.
-APP_VERSION = "V1.5.0"
+APP_VERSION = "V1.5.1"
 # Checked at every startup (see WebdbApp.__init__/_check_for_update_async) -
 # a public repo so this needs no embedded token (see auto_update.py's
 # docstring for the release/asset naming convention this expects).
@@ -682,8 +684,7 @@ class WebdbApp:
         self.pcb_choice_rules: list = []
         self.debug_sheets = {}
         self._qr_check_after_load = False
-        self.ar_prod5_from_sheet = None
-        self.ar_fact_rework_sheet = None
+        self.ar_prod5_sheets = {}
         self.device_choice_rules: list = []
         self.operator_names: dict = {}
         self.accounts_watch = None
@@ -1147,12 +1148,7 @@ class WebdbApp:
                 if GOOGLE_SHEET_ID else None
             )
             debug_sheets_future = executor.submit(init_debug_sheets, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
-            ar_prod5_from_sheet_future = executor.submit(
-                init_ar_prod5_from_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID
-            )
-            ar_fact_rework_sheet_future = executor.submit(
-                init_ar_fact_rework_sheet, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID
-            )
+            ar_prod5_sheets_future = executor.submit(init_ar_sheets, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
             device_choice_rules_future = (
                 executor.submit(load_device_choice_rules, FIREBASE_KEY_FILE, GOOGLE_SHEET_ID)
                 if GOOGLE_SHEET_ID else None
@@ -1244,21 +1240,18 @@ class WebdbApp:
             ar_mrb_sheet = _resolve(ar_mrb_sheet_future, "the Assembly Rework MRB sheet")
             qr_change_sheet = _resolve(qr_change_sheet_future, "the QR Change sheet")
             debug_sheets = _resolve(debug_sheets_future, "the Debug FROM/Fact sheets")
-            if debug_sheets is not None:
-                missing_debug_tabs = [
-                    debug_tab_name(kind, workcell)
-                    for kind in ("from", "fact") for workcell in DEBUG_WORKCELLS
-                    if (kind, workcell) not in debug_sheets
-                ]
-                if missing_debug_tabs:
-                    sheet_warnings.append(f"Could not find sheet tab(s): {', '.join(missing_debug_tabs)}")
+            ar_prod5_sheets = _resolve(ar_prod5_sheets_future, "the Assembly Rework From/Fact sheets")
+            missing_tabs = [
+                tab_name(kind, workcell)
+                for found, tab_name in ((debug_sheets, debug_tab_name), (ar_prod5_sheets, ar_tab_name))
+                if found is not None
+                for kind in ("from", "fact") for workcell in WORKCELLS
+                if (kind, workcell) not in found
+            ]
+            if missing_tabs:
+                sheet_warnings.append(f"Could not find sheet tab(s): {', '.join(missing_tabs)}")
             debug_sheets = debug_sheets or {}
-            ar_prod5_from_sheet = _resolve(
-                ar_prod5_from_sheet_future, "the Assembly Rework PROD5 VTP FROM sheet"
-            )
-            ar_fact_rework_sheet = _resolve(
-                ar_fact_rework_sheet_future, "the Assembly Rework PROD5 VTP Fact-Rework sheet"
-            )
+            ar_prod5_sheets = ar_prod5_sheets or {}
 
         self.result_queue.put((
             "login_result",
@@ -1269,7 +1262,7 @@ class WebdbApp:
              "mrb_sheet": mrb_sheet, "ar_mrb_sheet": ar_mrb_sheet, "qr_change_sheet": qr_change_sheet,
              "pcb_choice_rules": pcb_choice_rules, "operator_names": operator_names,
              "debug_sheets": debug_sheets,
-             "ar_prod5_from_sheet": ar_prod5_from_sheet, "ar_fact_rework_sheet": ar_fact_rework_sheet,
+             "ar_prod5_sheets": ar_prod5_sheets,
              "device_choice_rules": device_choice_rules,
              "sheet_warning": "\n".join(sheet_warnings) if sheet_warnings else None,
              "username": username, "password": password, "role": role,
@@ -2837,14 +2830,23 @@ class WebdbApp:
         threading.Thread(target=log_sheet_write_failure, args=(self.db, failure), daemon=True).start()
         self.result_queue.put(("sheet_write_failed", {"qr": qr, "sheet": sheet_label}))
 
-    def _debug_workcell(self, qr: str, board: str) -> str:
-        workcell = board_workcell(self.pcb_choice_rules, board)
-        if workcell in DEBUG_WORKCELLS:
+    def _workcell_for(self, app_mode: str, board: str):
+        """PROD/FIRE/VIDEO for a resolved board/device name - from the Type
+        column of PCB choice (Debug) or Device choice (Assembly Rework) -
+        or None if it has no Type there."""
+        if app_mode == "assembly_rework":
+            return device_workcell(self.device_choice_rules, board)
+        return board_workcell(self.pcb_choice_rules, board)
+
+    def _workcell(self, qr: str, board: str) -> str:
+        workcell = self._workcell_for(self.app_mode, board)
+        if workcell in WORKCELLS:
             return workcell
+        source = "Device choice" if self.app_mode == "assembly_rework" else "PCB choice"
         # Scheduled, not shown inline: every caller shows its own result
         # toast right after this, in the same spot, which would cover it.
         self.root.after(300, lambda: self._show_toast(
-            f"{qr}: no PROD/FIRE/VIDEO Type for \"{board}\" in Buffer file - PCB choice - logged to PROD.",
+            f"{qr}: no PROD/FIRE/VIDEO Type for \"{board}\" in Buffer file - {source} - logged to PROD.",
             kind="error", duration_ms=6000,
         ))
         return "PROD"
@@ -2856,7 +2858,7 @@ class WebdbApp:
         "Line" or "Buffer Repair"), picking the tab by the board's Type."""
         if should_skip_prod5_sheet(raw_board_name):
             return
-        workcell = self._debug_workcell(qr, board)
+        workcell = self._workcell(qr, board)
         sheet_label = debug_tab_name(kind, workcell)
         worksheet = self.debug_sheets.get((kind, workcell))
         if worksheet is None:
@@ -2868,10 +2870,28 @@ class WebdbApp:
                 record_debug_fact, (worksheet, process, operator, board, color, workcell), qr, sheet_label,
             )
 
+    def _write_ar_row(self, kind: str, qr: str, board: str, *, from_label: str = "",
+                      district_to: str = "", process: str = "", operator: str = "") -> None:
+        """Log one Assembly Rework event to AR_From_<Type> (kind="from",
+        buffer income) or AR_Fact_<Type> (kind="fact"; process is "Online
+        repair" or "Repair from buffer"), picking the tab by the device's
+        Type in Device choice."""
+        workcell = self._workcell(qr, board)
+        sheet_label = ar_tab_name(kind, workcell)
+        worksheet = self.ar_prod5_sheets.get((kind, workcell))
+        if worksheet is None:
+            self._log_sheet_unavailable(qr, sheet_label)
+        elif kind == "from":
+            self._write_prod5_row(record_ar_buffer_scan, (worksheet, from_label, board), qr, sheet_label)
+        else:
+            self._write_prod5_row(
+                record_ar_fact_rework_event, (worksheet, district_to, process, operator, board), qr, sheet_label,
+            )
+
     def _write_prod5_row(self, write_fn, args, qr: str, sheet_label: str) -> None:
         """Run one PROD5 Google Sheet write (record_debug_from/
-        record_debug_fact/record_ar_buffer_scan/record_ar_fact_rework_event,
-        or an undo_* reversal) on a background thread,
+        record_debug_fact/record_ar_buffer_scan/record_ar_fact_rework_event)
+        on a background thread,
         same as before - but unlike a bare `threading.Thread(target=write_fn,
         ...).start()`, an exception here no longer vanishes silently.
 
@@ -3082,8 +3102,7 @@ class WebdbApp:
         in_queue = self._check_and_remove_from_queue(qr)
         queue_note = "" if in_queue else " Not found in queue."
         if not board_text:
-            # No safe value to put in the Assembly Rework PROD5 VTP FROM
-            # sheet's strictly-validated Board dropdown - the device still
+            # No safe value to put in the AR_From sheet's Board dropdown - the device still
             # shows up in Buffer/DRD Buffer Tracking above, just not there.
             self._show_toast(
                 f"{qr}: added to Buffer, but no matching Device choice rule for "
@@ -3092,12 +3111,7 @@ class WebdbApp:
                 kind="error",
             )
         else:
-            if self.ar_prod5_from_sheet:
-                self._write_prod5_row(
-                    record_ar_buffer_scan, (self.ar_prod5_from_sheet, from_label, board_text), qr, "FROM"
-                )
-            else:
-                self._log_sheet_unavailable(qr, "FROM")
+            self._write_ar_row("from", qr, board_text, from_label=from_label)
             if not in_queue:
                 self._show_toast(f"{qr}: not found in queue", kind="error")
 
@@ -3211,13 +3225,10 @@ class WebdbApp:
         # below when it wasn't found.
         in_queue = self._check_and_remove_from_queue(qr)
         if is_ar:
-            if self.ar_fact_rework_sheet and ar_from_label:
-                operator = self.operator_names.get(self.username, self.username)
-                district_to = "QC" if "QC" in ar_from_label else "LONG"
-                self._write_prod5_row(
-                    record_ar_fact_rework_event,
-                    (self.ar_fact_rework_sheet, district_to, "Online repair", operator, record["board"]),
-                    qr, "Fact-Rework",
+            if ar_from_label:
+                self._write_ar_row(
+                    "fact", qr, record["board"], district_to="QC" if "QC" in ar_from_label else "LONG",
+                    process=AR_PROCESS_ONLINE_REPAIR, operator=self.operator_names.get(self.username, self.username),
                 )
         else:
             self._write_debug_row(
@@ -3294,7 +3305,7 @@ class WebdbApp:
         now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
         in_buffer = any(d["qr"] == qr for d in self.devices)
         if is_ar:
-            process = "Repair from buffer" if in_buffer else ""
+            process = AR_PROCESS_BUFFER_REPAIR if in_buffer else AR_PROCESS_ONLINE_REPAIR
         else:
             process = DEBUG_PROCESS_BUFFER_REPAIR if in_buffer else DEBUG_PROCESS_LINE
         record = {
@@ -3324,14 +3335,16 @@ class WebdbApp:
             sync_mrb_upserted, (record,), qr, "mrb",
         )
         # MRB is a terminal state reached independently of Completed, so
-        # this never routes through add_completed_device. The Buffer
-        # removal (and Assembly Rework's Fact-Rework write, which tracks
-        # units moving OUT of the buffer) only happens when this QR is
-        # genuinely sitting in Buffer right now.
-        if not is_ar:
-            # Debug logs every MRB unit to its Fact sheet - as Buffer
-            # Repair if it was sitting in Buffer, otherwise straight off
-            # the Line.
+        # this never routes through add_completed_device. Every MRB unit is
+        # logged to its Fact sheet - as a buffer repair if it was sitting
+        # in Buffer, otherwise as a line/online repair - and only a
+        # buffered unit is removed from Buffer.
+        if is_ar:
+            self._write_ar_row(
+                "fact", qr, record["board"], district_to="MRB", process=process,
+                operator=self.operator_names.get(self.username, self.username),
+            )
+        else:
             self._write_debug_row(
                 "fact", qr, info.get("board_name"), record["board"], info.get("color"),
                 process=process, operator=self.operator_names.get(self.username, self.username),
@@ -3347,16 +3360,6 @@ class WebdbApp:
             if self.view_mode == "buffer" and self.tree.exists(qr):
                 self.tree.delete(qr)
             self._refresh_summary()
-            if is_ar:
-                if self.ar_fact_rework_sheet:
-                    operator = self.operator_names.get(self.username, self.username)
-                    self._write_prod5_row(
-                        record_ar_fact_rework_event,
-                        (self.ar_fact_rework_sheet, "MRB", process, operator, record["board"]),
-                        qr, "Fact-Rework",
-                    )
-                else:
-                    self._log_sheet_unavailable(qr, "Fact-Rework")
         if is_ar and not resolved_board:
             self._show_toast(
                 f"{qr}: sent to MRB, but no matching Device choice rule for "
@@ -3579,26 +3582,26 @@ class WebdbApp:
                 raw_operator = item.get("debug_operator")
                 operator = self.operator_names.get(raw_operator, raw_operator)
                 board, color = item.get("board"), item.get("color")
+                workcell = self._workcell_for(app_mode, board) or "PROD"
                 if is_ar:
                     defect = item.get("defect") or ""
                     if view_mode == "buffer":
-                        if self.ar_prod5_from_sheet:
-                            undo_ar_buffer_scan(
-                                self.ar_prod5_from_sheet, item.get("defect"), board, expected_period, expected_shift,
-                            )
+                        worksheet = self.ar_prod5_sheets.get(("from", workcell))
+                        if worksheet:
+                            undo_ar_buffer_scan(worksheet, defect, board, expected_period, expected_shift)
                         continue
                     if view_mode == "online_repair":
-                        args = ("QC" if "QC" in defect else "LONG", "Online repair") if defect else None
+                        args = ("QC" if "QC" in defect else "LONG", AR_PROCESS_ONLINE_REPAIR) if defect else None
                     elif view_mode == "completed":
-                        args = ("QC" if "QC" in defect else "LONG", "Repair from buffer")
-                    else:  # mrb - only logged to Fact-Rework when it came out of Buffer
-                        args = ("MRB", "Repair from buffer") if item.get("process") == "Repair from buffer" else None
-                    if args and self.ar_fact_rework_sheet:
+                        args = ("QC" if "QC" in defect else "LONG", AR_PROCESS_BUFFER_REPAIR)
+                    else:  # mrb - rows saved before Process was recorded can't be matched
+                        args = ("MRB", item.get("process")) if item.get("process") else None
+                    worksheet = self.ar_prod5_sheets.get(("fact", workcell))
+                    if args and worksheet:
                         undo_ar_fact_rework_event(
-                            self.ar_fact_rework_sheet, *args, operator, board, expected_period, expected_shift,
+                            worksheet, *args, operator, board, expected_period, expected_shift,
                         )
                     continue
-                workcell = board_workcell(self.pcb_choice_rules, board) or "PROD"
                 if view_mode == "buffer":
                     worksheet = self.debug_sheets.get(("from", workcell))
                     if worksheet:
@@ -3842,18 +3845,11 @@ class WebdbApp:
             completed_device["attempt_count"] = original.get("attempt_count")
 
         if is_ar:
-            if self.ar_fact_rework_sheet:
-                district_to = "QC" if "QC" in (original.get("defect") or "") else "LONG"
-                self._write_prod5_row(
-                    record_ar_fact_rework_event,
-                    (
-                        self.ar_fact_rework_sheet, district_to, "Repair from buffer",
-                        operator, completed_device["board"],
-                    ),
-                    qr, "Fact-Rework",
-                )
-            else:
-                self._log_sheet_unavailable(qr, "Fact-Rework")
+            self._write_ar_row(
+                "fact", qr, completed_device["board"],
+                district_to="QC" if "QC" in (original.get("defect") or "") else "LONG",
+                process=AR_PROCESS_BUFFER_REPAIR, operator=operator,
+            )
         else:
             self._write_debug_row(
                 "fact", qr, original.get("board_name"), completed_device["board"], original.get("color"),
@@ -4329,8 +4325,7 @@ class WebdbApp:
         self.pcb_choice_rules = []
         self.operator_names = {}
         self.debug_sheets = {}
-        self.ar_prod5_from_sheet = None
-        self.ar_fact_rework_sheet = None
+        self.ar_prod5_sheets = {}
         self.device_choice_rules = []
         self.debug_devices = []
         self.debug_completed_devices = []
@@ -4423,8 +4418,7 @@ class WebdbApp:
                 self.pcb_choice_rules = data["pcb_choice_rules"]
                 self.operator_names = data["operator_names"]
                 self.debug_sheets = data["debug_sheets"]
-                self.ar_prod5_from_sheet = data["ar_prod5_from_sheet"]
-                self.ar_fact_rework_sheet = data["ar_fact_rework_sheet"]
+                self.ar_prod5_sheets = data["ar_prod5_sheets"]
                 self.device_choice_rules = data["device_choice_rules"]
                 self.username = data["username"]
                 self.role = data["role"]

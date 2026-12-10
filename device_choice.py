@@ -24,7 +24,7 @@ def load_device_choice_rules(key_path, sheet_id):
     rows = call_with_retry(_fetch_rows, key_path, sheet_id)[1:]  # skip header
     rules = []
     for row in rows:
-        mfg, pro_account, spec, region, color, choice = (row + [""] * 6)[:6]
+        mfg, pro_account, spec, region, color, choice, workcell = (row + [""] * 7)[:7]
         mfg, choice = mfg.strip(), choice.strip()
         if not mfg or not choice:
             continue
@@ -35,8 +35,19 @@ def load_device_choice_rules(key_path, sheet_id):
             "region": region.strip(),
             "color": color.strip(),
             "choice": choice,
+            "workcell": workcell.strip().upper(),
         })
     return rules
+
+
+def device_workcell(rules, choice):
+    """The Type (PROD/FIRE/VIDEO) of a resolved "Buffer file choice", or
+    None if no rule has that choice with a Type filled in. Rules loaded
+    from an older on-disk cache have no "workcell" and so never match."""
+    for rule in rules:
+        if rule["choice"] == choice and rule.get("workcell"):
+            return rule["workcell"]
+    return None
 
 
 def format_spec(specific_features) -> str:
